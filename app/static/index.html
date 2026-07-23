@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Google口コミ・ワード類似度分析</title>
+<style>
+  body { font-family: "Hiragino Sans", "Yu Gothic", Meiryo, sans-serif; margin: 0; background: #f5f6f8; color: #222; }
+  .wrap { max-width: 860px; margin: 0 auto; padding: 16px; }
+  h1 { font-size: 1.2rem; }
+  .card { background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: 16px; margin-bottom: 16px; }
+  label { display: block; font-size: 0.85rem; margin: 8px 0 2px; color: #555; }
+  input[type=text], input[type=number] { width: 100%; box-sizing: border-box; padding: 8px; border: 1px solid #ccc; border-radius: 4px; font-size: 1rem; }
+  button { padding: 8px 18px; border: none; border-radius: 4px; font-size: 0.95rem; cursor: pointer; }
+  .primary { background: #1a73e8; color: #fff; }
+  .secondary { background: #e0e0e0; }
+  .danger-note { color: #b00020; }
+  .ok-note { color: #0a7d33; }
+  table.est { border-collapse: collapse; width: 100%; font-size: 0.9rem; }
+  table.est td { border-bottom: 1px solid #eee; padding: 4px 8px; }
+  #error { background: #fdecea; border: 1px solid #f5c6cb; color: #b00020; padding: 10px; border-radius: 6px; margin-bottom: 16px; white-space: pre-wrap; display: none; }
+  .store { border-bottom: 1px solid #eee; padding: 10px 4px; cursor: pointer; }
+  .store:hover { background: #f0f4ff; }
+  .store .head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+  .store .name { font-weight: bold; }
+  .store .addr { font-size: 0.8rem; color: #777; }
+  .badge { background: #1a73e8; color: #fff; border-radius: 10px; padding: 2px 10px; font-size: 0.85rem; white-space: nowrap; }
+  .badge.zero { background: #aaa; }
+  .detail { display: none; margin-top: 8px; }
+  .review { background: #fafafa; border: 1px solid #eee; border-radius: 6px; padding: 8px; margin: 6px 0; font-size: 0.9rem; white-space: pre-wrap; }
+  .review .meta { font-size: 0.75rem; color: #888; margin-bottom: 4px; }
+  mark { background: #ffe08a; border-radius: 3px; padding: 0 2px; }
+  .pct { font-size: 0.75rem; color: #b26a00; font-weight: bold; }
+  .slider-row { display: flex; align-items: center; gap: 12px; margin-bottom: 8px; flex-wrap: wrap; }
+  #loading { display: none; padding: 12px; color: #555; }
+  .muted { color: #888; font-size: 0.85rem; }
+  #zeroToggleRow { margin: 8px 0; font-size: 0.9rem; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Google口コミ・ワード類似度分析(Phase 1)</h1>
+  <div id="error"></div>
+
+  <!-- ① 検索フォーム -->
+  <div class="card" id="formCard">
+    <label>地域(例: 福岡市中央区)</label>
+    <input type="text" id="region" placeholder="福岡市中央区">
+    <label>業種(例: 焼肉店)</label>
+    <input type="text" id="industry" placeholder="焼肉店">
+    <label>検索ワード(例: 煙の問題)</label>
+    <input type="text" id="keyword" placeholder="煙の問題">
+    <label>取得店舗数の上限(最大 <span id="maxLimit">100</span>)</label>
+    <input type="number" id="maxPlaces" value="50" min="1">
+    <div style="margin-top:12px">
+      <button class="primary" id="estimateBtn">コストを確認して検索</button>
+    </div>
+  </div>
+
+  <!-- ② コスト確認 -->
+  <div class="card" id="estimateCard" style="display:none">
+    <h3 style="margin-top:0">実行前コスト確認</h3>
+    <table class="est" id="estTable"></table>
+    <p id="estNote" class="muted"></p>
+    <p id="freeNote"></p>
+    <div style="margin-top:12px; display:flex; gap:8px">
+      <button class="primary" id="approveBtn">承認して実行</button>
+      <button class="secondary" id="cancelBtn">キャンセル</button>
+    </div>
+  </div>
+
+  <div id="loading">検索・分析を実行中です…(店舗数によっては数分かかります)</div>
+
+  <!-- ③ 結果リスト -->
+  <div class="card" id="resultCard" style="display:none">
+    <h3 style="margin-top:0">結果: <span id="resultTitle"></span></h3>
+    <div class="slider-row">
+      <span>類似度閾値: <b id="thValue">70</b>%</span>
+      <input type="range" id="threshold" min="50" max="95" value="70" step="1" style="flex:1">
+    </div>
+    <div id="zeroToggleRow">
+      <label style="display:inline"><input type="checkbox" id="showZero"> 該当0件の店舗も表示する</label>
+    </div>
+    <div id="storeList"></div>
+    <p class="muted" id="statsLine"></p>
+  </div>
+</div>
+
+<script>
+let lastResult = null;
+let pendingReq = null;
+
+const $ = (id) => document.getElementById(id);
+const esc = (s) => s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+
+async function init() {
+  const cfg = await (await fetch("/api/config")).json();
+  $("maxLimit").textContent = cfg.max_places_limit;
+  $("maxPlaces").max = cfg.max_places_limit;
+  $("maxPlaces").value = cfg.default_places;
+  if (cfg.missing_keys.length > 0) {
+    showError(".env に次のAPIキーを設定してください: " + cfg.missing_keys.join(", "));
+  }
+}
+init();
+
+function showError(msg) { $("error").textContent = msg; $("error").style.display = "block"; }
+function clearError() { $("error").style.display = "none"; }
+
+$("estimateBtn").onclick = async () => {
+  clearError();
+  const req = {
+    region: $("region").value.trim(),
+    industry: $("industry").value.trim(),
+    keyword: $("keyword").value.trim(),
+    max_places: parseInt($("maxPlaces").value, 10) || 50,
+  };
+  if (!req.region || !req.industry || !req.keyword) {
+    showError("地域・業種・検索ワードをすべて入力してください。");
+    return;
+  }
+  const resp = await fetch("/api/estimate", {
+    method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(req),
+  });
+  if (!resp.ok) { showError("コスト試算に失敗しました。"); return; }
+  const est = await resp.json();
+  pendingReq = req;
+  renderEstimate(est);
+};
+
+function renderEstimate(est) {
+  const rows = [
+    ["検索クエリ", est.query],
+    ["Text Search 呼び出し予定", est.text_search_cached
+        ? "0回(キャッシュヒットにより省略)"
+        : `${est.text_search_calls}回`],
+    ["Place Details 呼び出し予定", `${est.details_calls}回` +
+        (est.details_cached > 0 ? `(${est.details_cached}回はキャッシュヒットにより省略)` : "")],
+    ["概算費用(定価ベース)", `$${est.gross_cost_usd} ≒ ${est.gross_cost_jpy}円(レート ${est.usd_jpy}円/$)`],
+    ["無料枠適用後の見込み費用", `$${est.net_cost_usd} ≒ ${est.net_cost_jpy}円`],
+    ["今月の使用量(本アプリ経由)",
+      `Text Search ${est.free_tier.text_search_used_this_month}/${est.free_tier.text_search_free}回、` +
+      `Place Details ${est.free_tier.details_used_this_month}/${est.free_tier.details_free}回`],
+  ];
+  $("estTable").innerHTML = rows.map(r => `<tr><td>${esc(r[0])}</td><td>${esc(String(r[1]))}</td></tr>`).join("");
+  $("estNote").textContent = est.uncertain
+    ? "※ 初回検索のため店舗数が未確定です。上記は上限値での見積もりで、実際はこれ以下になります。"
+    : "";
+  const free = est.free_tier.within_free;
+  $("freeNote").innerHTML = free
+    ? '<span class="ok-note">✔ 月間無料枠内に収まる見込みです(このアプリ経由の使用量ベース)。</span>'
+    : '<span class="danger-note">⚠ 月間無料枠を超える可能性があります。上記の見込み費用が課金されます。</span>';
+  $("estimateCard").style.display = "block";
+}
+
+$("cancelBtn").onclick = () => { $("estimateCard").style.display = "none"; pendingReq = null; };
+
+$("approveBtn").onclick = async () => {
+  if (!pendingReq) return;
+  $("estimateCard").style.display = "none";
+  $("resultCard").style.display = "none";
+  $("loading").style.display = "block";
+  try {
+    const resp = await fetch("/api/search", {
+      method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(pendingReq),
+    });
+    const data = await resp.json();
+    if (!resp.ok) { showError(data.error || "検索に失敗しました。"); return; }
+    lastResult = data;
+    if (data.error) showError(data.error);
+    renderResult();
+  } catch (e) {
+    showError("検索の実行中にエラーが発生しました: " + e);
+  } finally {
+    $("loading").style.display = "none";
+  }
+};
+
+// スライダー変更時は保存済みデータの再フィルタのみ (API呼び出しなし / F-6)
+$("threshold").oninput = () => { $("thValue").textContent = $("threshold").value; renderResult(); };
+$("showZero").onchange = () => renderResult();
+
+function reviewHits(review, th) {
+  return review.sentences.filter(s => s.matched === true && s.similarity !== null && s.similarity >= th);
+}
+
+function renderResult() {
+  if (!lastResult) return;
+  const th = parseInt($("threshold").value, 10);
+  $("resultTitle").textContent = `「${lastResult.query}」×「${lastResult.keyword}」`;
+
+  const stores = lastResult.places.map(p => {
+    const total = p.reviews.length;
+    const hitReviews = p.reviews.filter(r => reviewHits(r, th).length > 0);
+    return { p, total, hits: hitReviews.length };
+  });
+  // 並び順の既定: 該当件数の降順 (F-7)
+  stores.sort((a, b) => b.hits - a.hits);
+  const showZero = $("showZero").checked;
+  const visible = stores.filter(s => showZero || s.hits > 0);
+  const hiddenCount = stores.length - visible.length;
+
+  $("storeList").innerHTML = visible.map((s, i) => {
+    const badgeCls = s.hits === 0 ? "badge zero" : "badge";
+    return `
+    <div class="store" data-idx="${i}">
+      <div class="head">
+        <div>
+          <div class="name">${esc(s.p.name)}</div>
+          <div class="addr">${esc(s.p.address)}</div>
+        </div>
+        <div class="${badgeCls}">該当 ${s.hits}件 / 全 ${s.total}件</div>
+      </div>
+      <div class="detail">${renderDetail(s.p, th)}</div>
+    </div>`;
+  }).join("") + (hiddenCount > 0 ? `<p class="muted">該当0件の店舗 ${hiddenCount}件は非表示です(上のチェックで表示できます)。</p>` : "");
+
+  document.querySelectorAll(".store").forEach(el => {
+    el.querySelector(".head").parentElement.onclick = (ev) => {
+      const d = el.querySelector(".detail");
+      d.style.display = d.style.display === "block" ? "none" : "block";
+    };
+  });
+
+  const st = lastResult.stats;
+  $("statsLine").textContent =
+    `API使用: Text Search ${st.text_search_api_calls}回` +
+    (st.text_search_cached ? "(キャッシュ)" : "") +
+    `、Place Details ${st.details_api_calls}回(キャッシュヒット ${st.details_cache_hits}件)、` +
+    `エンベディング ${st.embedding_api_texts}文(キャッシュ ${st.embedding_cache_hits}件)、` +
+    `LLM判定 ${st.llm_checked}文(キャッシュ ${st.llm_cache_hits}件)、処理 ${lastResult.elapsed_seconds}秒`;
+  $("resultCard").style.display = "block";
+}
+
+function renderDetail(place, th) {
+  return place.reviews.map(r => {
+    const hits = reviewHits(r, th);
+    let html = esc(r.text);
+    // 該当した文をすべてハイライトし類似度%を併記 (F-8)
+    for (const s of hits) {
+      const escSent = esc(s.text);
+      html = html.split(escSent).join(
+        `<mark>${escSent} <span class="pct">${s.similarity}%</span></mark>`);
+    }
+    const date = r.published_at ? r.published_at.substring(0, 10) : "";
+    const label = hits.length > 0 ? `該当表現 ${hits.length}件` : "該当なし";
+    return `<div class="review"><div class="meta">${esc(date)} / ${label}</div>${html}</div>`;
+  }).join("");
+}
+</script>
+</body>
+</html>
